@@ -916,6 +916,13 @@ def _save_npuir_debug_output(stdout_bytes: bytes, stderr_bytes: bytes, tmpdir: s
     dump_manager.put(Path(output_path).read_text(encoding='utf-8'), "kernel.npuir.mlir", binary=False)
 
 
+def _vendor_npubin_command(compiler, source, options, output, metadata):
+    extra = metadata.get("tla_compiler_args", ())
+    if extra and os.path.basename(compiler) != "bishengir-compile":
+        raise ValueError(f"TLA compiler arguments require bishengir-compile, got {compiler!r}")
+    return [compiler, source, *options, *extra, "-o", output]
+
+
 def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resources):
     from .block_batching_vendor import classify_vendor_failure, require_candidate_binary
     report = metadata.get("block_batching")
@@ -1203,7 +1210,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if isinstance(masked_options, BatchDecline):
             return masked_options
         _compile_option_list += masked_options
-        cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
+        cmd_list = _vendor_npubin_command(npu_compiler_path, ttadapter_path, _compile_option_list,
+                                         bin_file, metadata)
 
         if opt.debug or knobs.autotuning.print:
             print_cmd_list = cmd_list.copy()
@@ -1222,6 +1230,12 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if match:
             # get the ub bits of triton kernel from bisheng for inductor autotune using
             metadata["required_ub_bits"] = int(match.group(1))
+
+        # The Ascend950 TLA compiler can emit a linked kernel.o even when
+        # the help-based probe predicts the legacy kernel_reloc.o name.
+        linked_binary = Path(bin_file + ".o")
+        if "tla_compiler_args" in metadata and not Path(bin_path).is_file() and linked_binary.is_file():
+            bin_path = str(linked_binary)
 
         if not Path(bin_path).exists():
             error_msg = ret.stderr.decode('utf-8') if ret.stderr else ''
@@ -1414,7 +1428,8 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
         if metadata.get("enable_hivm_batch_matmul"):
             _compile_option_list += ["--enable-hivm-batch-matmul"]
 
-        cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
+        cmd_list = _vendor_npubin_command(npu_compiler_path, ttadapter_path, _compile_option_list,
+                                         bin_file, metadata)
 
         if opt.debug or knobs.autotuning.print:
             print_cmd_list = cmd_list.copy()

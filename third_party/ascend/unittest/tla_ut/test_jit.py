@@ -110,6 +110,14 @@ def compiler_argv(request, tmp_path, monkeypatch):
     return calls
 
 
+def test_tla_linked_binary_with_legacy_probe(compiler_argv, monkeypatch):
+    if driver.active.get_current_target().arch == "Ascend910B2":
+        pytest.skip("Only the Ascend950 TLA compiler emits the linked object in this case.")
+    monkeypatch.setattr(ascend, "_check_bishengir_api_change", lambda: False)
+    tla.jit(_kernel).warmup(32, grid=(1, ))
+    assert len(compiler_argv) == 1
+
+
 def test_extra_options_cache_and_argv(compiler_argv):
     flags = ["--mlir-print-ir-after-all", "--probe=two words"]
     first_jit = tla.jit(_kernel)
