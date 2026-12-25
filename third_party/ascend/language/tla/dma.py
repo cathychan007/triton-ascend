@@ -10,7 +10,7 @@ from enum import Enum, IntEnum
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
                                   _unwrap_if_constexpr)
-from .core import buffer
+from .core import buffer, _row_major_strides
 
 
 class PadMode(Enum):
@@ -506,6 +506,94 @@ def store_ub_to_gm(src, dst, _semantic=None):
     """
     _route(src, dst, (("ub", "gm"), ))
     _semantic.builder.create_tla_store(src.handle, dst.handle)
+
+
+def _conv_dma_buffers(src, dst, spaces):
+    _route(src, dst, (spaces, ))
+    if src.dtype not in (float16, bfloat16) or src.dtype != dst.dtype:
+        raise TypeError("convolution DMA requires matching fp16 or bf16 buffers")
+    if None in dst.shape or dst.strides != _row_major_strides(dst.shape):
+        raise ValueError("convolution DMA requires a static contiguous destination")
+    capacity, alignment = (262144, 16) if dst.space == "l1" else (32768, 256)
+    if dst.offset is not None and (dst.offset < 0 or dst.offset % alignment):
+        raise ValueError("misaligned convolution DMA destination")
+    if (dst.offset or 0) + dst.shape[0] * dst.strides[0] > capacity:
+        raise ValueError("convolution DMA destination exceeds local memory capacity")
+
+
+@builtin
+def load_nchw_to_l1(src, dst, _semantic=None):
+    """Load one NCHW image or full-width strip into NC1HWC0 in Cube scope.
+
+    The GM view carries the original channel stride and element offset.
+    The last block of 16 channels is zero-padded.
+    """
+    _conv_dma_buffers(src, dst, ("gm", "l1"))
+    if len(src.shape) != 4 or src.shape[0] != 1 or None in src.shape:
+        raise ValueError("load_nchw_to_l1 requires a static [1,C,H,W] strip")
+    _, c, h, w = src.shape
+    if dst.shape != (1, (c + 15) // 16, h, w, 16):
+        raise ValueError("load_nchw_to_l1 expects [1,ceil(C/16),H,W,16]")
+    if src.offset is not None and src.offset < 0:
+        raise ValueError("load_nchw_to_l1 requires a nonnegative source offset")
+    if h * w > 16384:
+        raise ValueError("load_nchw_to_l1 spatial extent exceeds 16384")
+    _, channel, row, column = src.strides
+    if column not in (None, 1) or row not in (None, w) or (channel is not None and channel < h * w):
+        raise ValueError("load_nchw_to_l1 requires contiguous rows and non-overlapping channels")
+    _semantic.builder.create_tla_nchw_to_l1(src.handle, dst.handle)
+
+
+def _conv_pair(value, name):
+    values = tuple(_integer(v, name) for v in _unwrap_if_constexpr(value))
+    if len(values) != 2 or any(v < 1 or v > 255 for v in values):
+        raise ValueError(f"{name} must be a pair of integers in [1, 255]")
+    return values
+
+
+@builtin
+def load3d(src, dst, m_start, m_len, k_start, k_len, kernel, stride=(1, 1), dilation=(1, 1),
+           padding=(0, 0, 0, 0), _semantic=None):
+    """Load a local NC1HWC0 window into L0A in Cube scope.
+
+    Kernel, stride and dilation are static (height, width) pairs. Padding is
+    (left, right, top, bottom). Padding and M/K bounds may be scalar tensors.
+    K is ordered by (channel block, kernel row, kernel column, channel lane).
+    Only the first m_len rows of the final tile are valid.
+    """
+    _conv_dma_buffers(src, dst, ("l1", "l0a"))
+    if (len(src.shape) != 5 or src.shape[0] != 1 or src.shape[-1] != 16 or None in src.shape
+            or src.strides != _row_major_strides(src.shape)):
+        raise ValueError("load3d requires a static contiguous [1,C1,H,W,16] source")
+    if len(dst.shape) != 4 or dst.shape[-2:] != (16, 16):
+        raise ValueError("load3d expects [K/16,ceil(M/16),16,16] in L0A")
+    if (src.offset or 0) < 0 or (src.offset or 0) % 16 or (src.offset or 0) + src.strides[0] > 262144:
+        raise ValueError("load3d source is misaligned or exceeds L1 capacity")
+    fields = _conv_pair(kernel, "kernel") + _conv_pair(stride, "stride") + _conv_pair(dilation, "dilation")
+    pads = tuple(_unwrap_if_constexpr(padding))
+    if len(pads) != 4:
+        raise ValueError("load3d padding must be (left, right, top, bottom)")
+    bounds = tuple(_unwrap_if_constexpr(v) for v in (m_start, m_len, k_start, k_len) + pads)
+    if any(v is None or type(v) is bool for v in bounds):
+        raise ValueError("load3d requires all window parameters")
+    m, ml, k, kl = bounds[:4]
+    if any(type(v) is int and not 0 <= v <= 65535 for v in bounds[:4]):
+        raise ValueError("load3d M/K values must fit unsigned 16-bit fields")
+    if any(type(v) is int and not 0 <= v <= 255 for v in bounds[4:]):
+        raise ValueError("load3d padding must be in [0, 255]")
+    if ((type(k) is int and k % 16) or (type(kl) is int and kl != dst.shape[0] * 16)
+            or (type(ml) is int and (ml + 15) // 16 != dst.shape[1])):
+        raise ValueError("load3d requires aligned K and matching M/K tile dimensions")
+    if type(m) is int and type(ml) is int and all(type(v) is int for v in bounds[4:]):
+        left, right, top, bottom = bounds[4:]
+        kh, kw, sh, sw, dh, dw = fields
+        ho = (src.shape[2] + top + bottom - (kh - 1) * dh - 1) // sh + 1
+        wo = (src.shape[3] + left + right - (kw - 1) * dw - 1) // sw + 1
+        if ho <= 0 or wo <= 0 or m + ml > ho * wo:
+            raise ValueError("load3d M tile exceeds the local output plane")
+    if type(k) is int and k + dst.shape[0] * 16 > src.shape[1] * 16 * fields[0] * fields[1]:
+        raise ValueError("load3d K tile exceeds the channel block")
+    _semantic.builder.create_tla_load3d(src.handle, dst.handle, [_scalar(v, _semantic) for v in bounds], fields)
 
 
 @builtin

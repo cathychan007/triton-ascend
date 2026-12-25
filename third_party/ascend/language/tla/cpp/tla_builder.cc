@@ -1761,6 +1761,38 @@ void init_tla_builder(py::module &&m) {
              checkDmaBuffers(src, dst);
              self.create<hivm::L12UBOp>(TypeRange{}, src, dst);
            })
+      .def("create_tla_nchw_to_l1",
+           [](TLABuilder &self, Value src, Value dst) {
+             checkDmaBuffers(src, dst);
+             auto &builder = self.getBuilder();
+             if (enclosingCoreType(builder) != hivm::TCoreType::CUBE)
+               throw std::invalid_argument("load_nchw_to_l1 requires cube core");
+             self.create<hivm::NCHW2NC1HWC0Op>(
+                 src, dst, builder.getI64IntegerAttr(1), /*pre_alloc=*/nullptr);
+           })
+      .def("create_tla_load3d",
+           [](TLABuilder &self, Value src, Value dst,
+              const std::vector<Value> &bounds,
+              const std::vector<int64_t> &fields) {
+             checkDmaBuffers(src, dst);
+             auto &builder = self.getBuilder();
+             if (enclosingCoreType(builder) != hivm::TCoreType::CUBE)
+               throw std::invalid_argument("load3d requires cube core");
+             if (bounds.size() != 8 || fields.size() != 6)
+               throw std::invalid_argument("invalid load3d parameter count");
+             SmallVector<Value> indices;
+             for (Value value : bounds)
+               indices.push_back(dmaIndexOperand(self, value));
+             self.create<hivm::Load3DOp>(
+                 src, dst, indices[0], indices[1], indices[2], indices[3],
+                 indices[4], indices[5], indices[6], indices[7],
+                 builder.getI64IntegerAttr(fields[0]),
+                 builder.getI64IntegerAttr(fields[1]),
+                 builder.getI64IntegerAttr(fields[2]),
+                 builder.getI64IntegerAttr(fields[3]),
+                 builder.getI64IntegerAttr(fields[4]),
+                 builder.getI64IntegerAttr(fields[5]));
+           })
       .def("create_tla_l12bt",
            [](TLABuilder &self, Value src, Value dst, Value n) {
              checkDmaBuffers(src, dst);

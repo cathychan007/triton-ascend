@@ -70,6 +70,8 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_nd2nz',
         'create_tla_copy',
         'create_tla_l12ub',
+        'create_tla_nchw_to_l1',
+        'create_tla_load3d',
         'create_tla_l12bt',
         'create_tla_l12l0',
         'create_tla_fixpipe',
